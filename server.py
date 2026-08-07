@@ -243,201 +243,185 @@ def player_api():
 
 def create_stream(channel):
 
-
-    # إيقاف البث القديم لنفس القناة
-    if channel in processes:
-
-        try:
-
-            processes[channel].terminate()
-
-        except:
-
-            pass
-
-
-        del processes[channel]
-
-
-
-    # حذف الـ queue القديمة
-
-    if channel in streams:
-
-        try:
-
-            while not streams[channel].empty():
-
-                streams[channel].get_nowait()
-
-        except:
-
-            pass
-
-
-        del streams[channel]
-
-
-
     videos = get_videos()
 
-
     if channel < 1 or channel > len(videos):
-
         return None
-
 
     video = os.path.join(
         VIDEO_FOLDER,
         videos[channel - 1]
     )
 
+    # إذا كان هناك بث يعمل فعلاً، استخدمه
+    if channel in processes:
 
+        process = processes[channel]
+
+        if process.poll() is None and channel in streams:
+            return streams[channel]
+
+        processes.pop(channel, None)
+        streams.pop(channel, None)
+
+    # Queue كبيرة كما هي حتى نحافظ على الاستقرار
     q = queue.Queue(
         maxsize=1800
     )
-
-
 
     def run_ffmpeg():
 
         is_audio = video.lower().endswith(".mp3")
 
-
         if is_audio:
 
             cmd = [
-
                 "ffmpeg",
+
+                "-hide_banner",
+                "-loglevel", "error",
 
                 "-re",
 
-                "-stream_loop",
-                "-1",
+                "-stream_loop", "-1",
 
-                "-i",
-                video,
+                "-i", video,
 
-
-                "-f",
-                "lavfi",
+                "-f", "lavfi",
 
                 "-i",
                 "color=c=black:s=1280x720:r=25",
 
+                "-map", "1:v:0",
 
-                "-map",
-                "1:v",
+                "-map", "0:a:0",
 
-                "-map",
-                "0:a",
+                "-c:v", "libx264",
 
+                "-preset", "veryfast",
 
-                "-c:v",
-                "libx264",
+                "-pix_fmt", "yuv420p",
 
-                "-preset",
-                "veryfast",
+                "-c:a", "aac",
 
+                "-b:a", "128k",
 
-                "-c:a",
-                "aac",
+                "-ar", "44100",
 
-                "-b:a",
-                "128k",
+                "-f", "mpegts",
 
-
-                "-f",
-                "mpegts",
+                "-mpegts_flags", "+resend_headers",
 
                 "pipe:1"
-
             ]
-
 
         else:
 
             cmd = [
-
                 "ffmpeg",
+
+                "-hide_banner",
+                "-loglevel", "error",
 
                 "-re",
 
-                "-stream_loop",
-                "-1",
+                "-stream_loop", "-1",
 
-                "-i",
-                video,
+                "-i", video,
 
+                "-c:v", "copy",
 
-                "-c:v",
-                "copy",
+                "-c:a", "aac",
 
-                "-c:a",
-                "aac",
+                "-b:a", "128k",
 
+                "-ar", "44100",
 
-                "-f",
-                "mpegts",
+                "-f", "mpegts",
+
+                "-mpegts_flags", "+resend_headers",
 
                 "pipe:1"
-
             ]
 
+        try:
 
+            process = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=0
+            )
 
-        process = subprocess.Popen(
+        except Exception as e:
 
-            cmd,
+            print(
+                "FFMPEG START ERROR:",
+                e
+            )
 
-            stdout=subprocess.PIPE,
-
-            stderr=subprocess.DEVNULL
-
-        )
-
+            return
 
         processes[channel] = process
 
+        print(
+            "STREAM STARTED:",
+            channel,
+            videos[channel - 1]
+        )
 
+        try:
 
-        while True:
+            while True:
 
-            data = process.stdout.read(
-                188 * 100
-            )
-
-
-            if not data:
-
-                break
-
-
-            try:
-
-                q.put(
-                    data,
-                    timeout=1
+                data = process.stdout.read(
+                    188 * 100
                 )
 
-            except queue.Full:
+                if not data:
+                    break
 
-                pass
+                try:
 
+                    q.put(
+                        data,
+                        timeout=2
+                    )
 
+                except queue.Full:
 
-    threading.Thread(
+                    # حذف أقدم جزء إذا امتلأت الـ Queue
+                    try:
+                        q.get_nowait()
+                    except queue.Empty:
+                        pass
 
-        target=run_ffmpeg,
+                    try:
+                        q.put_nowait(data)
+                    except queue.Full:
+                        pass
 
-        daemon=True
+        finally:
 
-    ).start()
+            if processes.get(channel) is process:
 
+                processes.pop(
+                    channel,
+                    None
+                )
 
+            print(
+                "STREAM STOPPED:",
+                channel
+            )
 
+    # نحفظ الـ Queue قبل تشغيل FFmpeg
     streams[channel] = q
 
+    threading.Thread(
+        target=run_ffmpeg,
+        daemon=True
+    ).start()
 
     return q
 
@@ -449,52 +433,63 @@ def create_stream(channel):
 @app.route("/live/<user>/<password>/<int:id>.ts")
 def live(user, password, id):
 
-
     if user != USERNAME or password != PASSWORD:
-
-        return "Denied",403
-
+        return "Denied", 403
 
 
     q = create_stream(id)
 
 
-
     if q is None:
-
-        return "Missing",404
-
+        return "Missing", 404
 
 
-    # انتظار تجهيز البث الجديد (فيديو + صوت)
+    # =========================
+    # انتظار أول بيانات حقيقية
+    # =========================
 
-    time.sleep(4)
+    try:
 
+        first_data = q.get(
+            timeout=15
+        )
+
+    except queue.Empty:
+
+        return "Stream failed to start", 503
 
 
     def gen():
 
+        # إرسال أول جزء حصلنا عليه
+        if first_data:
+            yield first_data
+
 
         while True:
-
 
             try:
 
                 data = q.get(
-                    timeout=10
+                    timeout=15
                 )
 
-
                 if data:
-
                     yield data
-
 
 
             except queue.Empty:
 
-                break
+                # إذا لم يعد FFmpeg يعمل
+                # ننهي الاتصال بدل تحميل أبدي
 
+                process = processes.get(id)
+
+                if process is None:
+                    break
+
+                if process.poll() is not None:
+                    break
 
 
     return Response(
@@ -885,4 +880,4 @@ if __name__ == "__main__":
         host="0.0.0.0",
         port=8080,
         threaded=True
-    )
+            )
