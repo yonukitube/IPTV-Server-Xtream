@@ -6,6 +6,10 @@ import subprocess
 import threading
 import time
 import queue
+import json
+import uuid
+import urllib.request
+import urllib.error
 
 
 app = Flask(__name__)
@@ -71,32 +75,98 @@ def get_ip():
 # GET VIDEOS
 # =========================
 
-def get_videos():
-
-    os.makedirs(
-        VIDEO_FOLDER,
-        exist_ok=True
+def get_sources():
+    """Return local media files and .ytv remote-screen manifests."""
+    os.makedirs(VIDEO_FOLDER, exist_ok=True)
+    return sorted(
+        f for f in os.listdir(VIDEO_FOLDER)
+        if f.lower().endswith((".mp4", ".mkv", ".avi", ".mp3", ".ytv"))
     )
 
 
-    return sorted([
+def get_videos():
+    return get_sources()
 
-        f
 
-        for f in os.listdir(VIDEO_FOLDER)
+def load_remote_manifest(name):
+    if not name.lower().endswith(".ytv"):
+        return None
 
-        if f.lower().endswith(
-            (
-                ".mp4",
-                ".mkv",
-                ".avi",
-                ".mp3"
-            )
+    path = os.path.join(VIDEO_FOLDER, name)
+
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+
+        if data.get("type") != "yonuk_remote_screen":
+            return None
+
+        url = data.get("stream_url")
+        if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+            return None
+
+        return data
+
+    except Exception as e:
+        print("REMOTE MANIFEST ERROR:", name, e)
+        return None
+
+
+def fetch_remote_stream(url):
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "Yonuk-IPTV-Server/1.0"}
+    )
+    return urllib.request.urlopen(req, timeout=15)
+
+
+
+# =========================
+# M3U PLAYLIST (Xtream)
+# =========================
+
+@app.route("/get.php", methods=["GET"])
+def get_m3u():
+    user = request.args.get("username", "")
+    password = request.args.get("password", "")
+
+    if user != USERNAME or password != PASSWORD:
+        return "Unauthorized", 401
+
+    # Use the same ordered source list and IDs as get_live_streams().
+    sources = get_sources()
+    base_url = request.host_url.rstrip("/")
+    lines = ["#EXTM3U"]
+
+    from urllib.parse import quote
+
+    for stream_id, source in enumerate(sources, 1):
+        manifest = load_remote_manifest(source)
+        name = (
+            manifest.get("name", os.path.splitext(source)[0])
+            if manifest else os.path.splitext(source)[0]
         )
+        # Keep each EXTINF entry on one line and safely quote its display name.
+        name = str(name).replace("\r", " ").replace("\n", " ").replace('"', "'")
+        stream_url = (
+            f"{base_url}/live/"
+            f"{quote(USERNAME, safe='')}/"
+            f"{quote(PASSWORD, safe='')}/"
+            f"{stream_id}.ts"
+        )
+        lines.append(
+            f'#EXTINF:-1 tvg-name="{name}" group-title="Videos",{name}'
+        )
+        lines.append(stream_url)
 
-    ])
-
-
+    return Response(
+        "\n".join(lines) + "\n",
+        mimetype="audio/x-mpegurl",
+        headers={
+            "Content-Disposition": 'inline; filename="playlist.m3u"',
+            "Cache-Control": "no-cache, no-store, must-revalidate"
+        }
+    )
 
 
 # =====================
@@ -186,43 +256,30 @@ def player_api():
     # Videos list
     if action == "get_live_streams":
 
-        videos = get_videos()
-
-        print("VIDEOS:", videos)
-
-
+        sources = get_sources()
         result = []
 
+        for i, source in enumerate(sources, 1):
 
-        for i, video in enumerate(videos, 1):
+            manifest = load_remote_manifest(source)
 
             result.append({
-
                 "num": i,
-
-                "name": os.path.splitext(video)[0],
-
+                "name": (
+                    manifest.get("name", os.path.splitext(source)[0])
+                    if manifest else os.path.splitext(source)[0]
+                ),
                 "stream_type": "live",
-
                 "stream_id": i,
-
                 "category_id": "1",
-
                 "container_extension": "ts",
-
                 "stream_icon": "",
-
                 "tv_archive": 0,
-
                 "tv_archive_duration": 0,
-
                 "added": str(int(time.time())),
-
                 "direct_source":
-                f"http://{get_ip()}:8080/live/{USERNAME}/{PASSWORD}/{i}.ts"
-
+                    f"http://{get_ip()}:8080/live/{USERNAME}/{PASSWORD}/{i}.ts"
             })
-
 
         return jsonify(result)
 
@@ -243,17 +300,78 @@ def player_api():
 
 def create_stream(channel):
 
-    videos = get_videos()
+    sources = get_sources()
 
-    if channel < 1 or channel > len(videos):
+    if channel < 1 or channel > len(sources):
         return None
 
-    video = os.path.join(
-        VIDEO_FOLDER,
-        videos[channel - 1]
-    )
+    source_name = sources[channel - 1]
+    manifest = load_remote_manifest(source_name)
 
-    # إذا كان هناك بث يعمل فعلاً، استخدمه
+    # Remote screen: relay the phone's MPEG-TS stream.
+    if manifest:
+        if channel in processes and channel in streams:
+            return streams[channel]
+
+        q = queue.Queue(maxsize=1800)
+
+        def run_remote():
+            response = None
+
+            try:
+                print("REMOTE STREAM CONNECTING:", manifest["stream_url"])
+
+                response = fetch_remote_stream(
+                    manifest["stream_url"]
+                )
+
+                processes[channel] = response
+
+                while True:
+                    data = response.read(188 * 100)
+
+                    if not data:
+                        break
+
+                    try:
+                        q.put(data, timeout=2)
+                    except queue.Full:
+                        try:
+                            q.get_nowait()
+                        except queue.Empty:
+                            pass
+                        try:
+                            q.put_nowait(data)
+                        except queue.Full:
+                            pass
+
+            except Exception as e:
+                print("REMOTE STREAM ERROR:", e)
+
+            finally:
+                try:
+                    if response is not None:
+                        response.close()
+                except Exception:
+                    pass
+
+                if processes.get(channel) is response:
+                    processes.pop(channel, None)
+
+                print("REMOTE STREAM STOPPED:", channel)
+
+        streams[channel] = q
+
+        threading.Thread(
+            target=run_remote,
+            daemon=True
+        ).start()
+
+        return q
+
+    # Existing local-file behavior.
+    video = os.path.join(VIDEO_FOLDER, source_name)
+
     if channel in processes:
 
         process = processes[channel]
@@ -264,10 +382,7 @@ def create_stream(channel):
         processes.pop(channel, None)
         streams.pop(channel, None)
 
-    # Queue كبيرة كما هي حتى نحافظ على الاستقرار
-    q = queue.Queue(
-        maxsize=1800
-    )
+    q = queue.Queue(maxsize=1800)
 
     def run_ffmpeg():
 
@@ -277,41 +392,23 @@ def create_stream(channel):
 
             cmd = [
                 "ffmpeg",
-
                 "-hide_banner",
                 "-loglevel", "error",
-
                 "-re",
-
                 "-stream_loop", "-1",
-
                 "-i", video,
-
                 "-f", "lavfi",
-
-                "-i",
-                "color=c=black:s=1280x720:r=25",
-
+                "-i", "color=c=black:s=1280x720:r=25",
                 "-map", "1:v:0",
-
                 "-map", "0:a:0",
-
                 "-c:v", "libx264",
-
                 "-preset", "veryfast",
-
                 "-pix_fmt", "yuv420p",
-
                 "-c:a", "aac",
-
                 "-b:a", "128k",
-
                 "-ar", "44100",
-
                 "-f", "mpegts",
-
                 "-mpegts_flags", "+resend_headers",
-
                 "pipe:1"
             ]
 
@@ -319,78 +416,48 @@ def create_stream(channel):
 
             cmd = [
                 "ffmpeg",
-
                 "-hide_banner",
                 "-loglevel", "error",
-
                 "-re",
-
                 "-stream_loop", "-1",
-
                 "-i", video,
-
                 "-c:v", "copy",
-
                 "-c:a", "aac",
-
                 "-b:a", "128k",
-
                 "-ar", "44100",
-
                 "-f", "mpegts",
-
                 "-mpegts_flags", "+resend_headers",
-
                 "pipe:1"
             ]
 
         try:
-
             process = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 bufsize=0
             )
-
         except Exception as e:
-
-            print(
-                "FFMPEG START ERROR:",
-                e
-            )
-
+            print("FFMPEG START ERROR:", e)
             return
 
         processes[channel] = process
 
-        print(
-            "STREAM STARTED:",
-            channel,
-            videos[channel - 1]
-        )
+        print("STREAM STARTED:", channel, source_name)
 
         try:
-
             while True:
 
-                data = process.stdout.read(
-                    188 * 100
-                )
+                data = process.stdout.read(188 * 100)
 
                 if not data:
                     break
 
                 try:
-
-                    q.put(
-                        data,
-                        timeout=2
-                    )
+                    q.put(data, timeout=2)
 
                 except queue.Full:
 
-                    # حذف أقدم جزء إذا امتلأت الـ Queue
                     try:
                         q.get_nowait()
                     except queue.Empty:
@@ -404,18 +471,10 @@ def create_stream(channel):
         finally:
 
             if processes.get(channel) is process:
+                processes.pop(channel, None)
 
-                processes.pop(
-                    channel,
-                    None
-                )
+            print("STREAM STOPPED:", channel)
 
-            print(
-                "STREAM STOPPED:",
-                channel
-            )
-
-    # نحفظ الـ Queue قبل تشغيل FFmpeg
     streams[channel] = q
 
     threading.Thread(
@@ -426,7 +485,78 @@ def create_stream(channel):
     return q
 
 
+@app.route("/remote-screen/register", methods=["POST"])
+def register_remote_screen():
 
+    payload = request.get_json(silent=True) or {}
+
+    name = str(payload.get("name") or "Phone Screen").strip()[:80]
+    stream_url = str(payload.get("stream_url") or "").strip()
+
+    if not stream_url.startswith(("http://", "https://")):
+        return jsonify({
+            "status": "error",
+            "message": "stream_url must start with http:// or https://"
+        }), 400
+
+    stream_id = uuid.uuid4().hex[:12]
+
+    return jsonify({
+        "status": "success",
+        "stream_id": stream_id,
+        "name": name,
+        "stream_url": stream_url,
+        "manifest_type": "yonuk_remote_screen",
+        "version": 1
+    })
+
+
+@app.route("/remote-screen/manifest", methods=["POST"])
+def create_remote_manifest():
+
+    payload = request.get_json(silent=True) or {}
+
+    name = str(payload.get("name") or "Phone Screen").strip()[:80]
+    stream_url = str(payload.get("stream_url") or "").strip()
+
+    if not stream_url.startswith(("http://", "https://")):
+        return jsonify({
+            "status": "error",
+            "message": "stream_url must start with http:// or https://"
+        }), 400
+
+    safe = re.sub(r"[^A-Za-z0-9._ -]+", "_", name).strip() or "Phone Screen"
+    filename = safe + ".ytv"
+    n = 2
+
+    while os.path.exists(os.path.join(VIDEO_FOLDER, filename)):
+        filename = f"{safe} ({n}).ytv"
+        n += 1
+
+    manifest = {
+        "type": "yonuk_remote_screen",
+        "version": 1,
+        "name": name,
+        "stream_url": stream_url,
+        "video": "h264",
+        "audio": "aac",
+        "container": "mpegts"
+    }
+
+    os.makedirs(VIDEO_FOLDER, exist_ok=True)
+
+    with open(
+        os.path.join(VIDEO_FOLDER, filename),
+        "w",
+        encoding="utf-8"
+    ) as f:
+        json.dump(manifest, f, ensure_ascii=False, indent=2)
+
+    return jsonify({
+        "status": "success",
+        "filename": filename,
+        "manifest": manifest
+    })
 
 
 
@@ -488,8 +618,9 @@ def live(user, password, id):
                 if process is None:
                     break
 
-                if process.poll() is not None:
-                    break
+                if hasattr(process, "poll"):
+                    if process.poll() is not None:
+                        break
 
 
     return Response(
@@ -880,4 +1011,4 @@ if __name__ == "__main__":
         host="0.0.0.0",
         port=8080,
         threaded=True
-            )
+    )
