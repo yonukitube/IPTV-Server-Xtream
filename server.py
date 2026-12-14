@@ -1,4 +1,4 @@
-from flask import Flask, Response, jsonify, request
+from flask import Flask, Response, jsonify, request, render_template_string, redirect
 
 import os
 import socket
@@ -8,6 +8,8 @@ import time
 import queue
 import json
 import uuid
+import re
+import tempfile
 import urllib.request
 import urllib.error
 
@@ -23,6 +25,7 @@ USERNAME = "test"
 PASSWORD = "1234"
 
 VIDEO_FOLDER = "videos"
+CHANNEL_IDS_FILE = "channel_ids.json"
 
 HOST = "0.0.0.0"
 
@@ -34,9 +37,11 @@ PORT = 8080
 # GLOBAL DATA
 # =========================
 
+# Active stream state, keyed by persistent channel ID.
 streams = {}
-
-processes = {}
+processes = {}  # Kept for compatibility with existing status/cleanup code.
+stream_lock = threading.RLock()
+channel_ids_lock = threading.RLock()
 
 
 
@@ -86,6 +91,58 @@ def get_sources():
 
 def get_videos():
     return get_sources()
+
+
+def get_channel_ids():
+    """Return stable integer IDs for media filenames.
+
+    IDs are persisted so adding/removing a file does not renumber other channels.
+    Removed filenames keep their old IDs reserved; this avoids accidental reuse.
+    """
+    os.makedirs(VIDEO_FOLDER, exist_ok=True)
+    with channel_ids_lock:
+        try:
+            with open(CHANNEL_IDS_FILE, "r", encoding="utf-8") as f:
+                mapping = json.load(f)
+            if not isinstance(mapping, dict):
+                mapping = {}
+        except (OSError, ValueError, TypeError):
+            mapping = {}
+
+        used = {int(v) for v in mapping.values() if str(v).isdigit() and int(v) > 0}
+        next_id = max(used, default=0) + 1
+        changed = False
+
+        for filename in get_sources():
+            value = mapping.get(filename)
+            if not (isinstance(value, int) and value > 0):
+                while next_id in used:
+                    next_id += 1
+                mapping[filename] = next_id
+                used.add(next_id)
+                next_id += 1
+                changed = True
+
+        if changed or not os.path.exists(CHANNEL_IDS_FILE):
+            temp_path = CHANNEL_IDS_FILE + ".tmp"
+            with open(temp_path, "w", encoding="utf-8") as f:
+                json.dump(mapping, f, ensure_ascii=False, indent=2)
+            os.replace(temp_path, CHANNEL_IDS_FILE)
+
+        return {name: int(cid) for name, cid in mapping.items()
+                if isinstance(cid, int) and cid > 0}
+
+
+def get_source_by_channel_id(channel_id):
+    mapping = get_channel_ids()
+    for filename, assigned_id in mapping.items():
+        if assigned_id == channel_id and os.path.isfile(os.path.join(VIDEO_FOLDER, filename)):
+            return filename
+    return None
+
+
+def get_channel_id(filename):
+    return get_channel_ids().get(filename)
 
 
 def load_remote_manifest(name):
@@ -140,7 +197,9 @@ def get_m3u():
 
     from urllib.parse import quote
 
-    for stream_id, source in enumerate(sources, 1):
+    channel_ids = get_channel_ids()
+    for source in sources:
+        stream_id = channel_ids[source]
         manifest = load_remote_manifest(source)
         name = (
             manifest.get("name", os.path.splitext(source)[0])
@@ -257,9 +316,11 @@ def player_api():
     if action == "get_live_streams":
 
         sources = get_sources()
+        channel_ids = get_channel_ids()
         result = []
 
-        for i, source in enumerate(sources, 1):
+        for source in sources:
+            i = channel_ids[source]
 
             manifest = load_remote_manifest(source)
 
@@ -298,191 +359,222 @@ def player_api():
 # =====================
 
 
-def create_stream(channel):
+def _broadcast_stream_data(state, data):
+    """Fan out one encoded chunk to every viewer's private queue."""
+    with stream_lock:
+        subscribers = list(state["subscribers"])
 
-    sources = get_sources()
-
-    if channel < 1 or channel > len(sources):
-        return None
-
-    source_name = sources[channel - 1]
-    manifest = load_remote_manifest(source_name)
-
-    # Remote screen: relay the phone's MPEG-TS stream.
-    if manifest:
-        if channel in processes and channel in streams:
-            return streams[channel]
-
-        q = queue.Queue(maxsize=1800)
-
-        def run_remote():
-            response = None
-
-            try:
-                print("REMOTE STREAM CONNECTING:", manifest["stream_url"])
-
-                response = fetch_remote_stream(
-                    manifest["stream_url"]
-                )
-
-                processes[channel] = response
-
-                while True:
-                    data = response.read(188 * 100)
-
-                    if not data:
-                        break
-
-                    try:
-                        q.put(data, timeout=2)
-                    except queue.Full:
-                        try:
-                            q.get_nowait()
-                        except queue.Empty:
-                            pass
-                        try:
-                            q.put_nowait(data)
-                        except queue.Full:
-                            pass
-
-            except Exception as e:
-                print("REMOTE STREAM ERROR:", e)
-
-            finally:
-                try:
-                    if response is not None:
-                        response.close()
-                except Exception:
-                    pass
-
-                if processes.get(channel) is response:
-                    processes.pop(channel, None)
-
-                print("REMOTE STREAM STOPPED:", channel)
-
-        streams[channel] = q
-
-        threading.Thread(
-            target=run_remote,
-            daemon=True
-        ).start()
-
-        return q
-
-    # Existing local-file behavior.
-    video = os.path.join(VIDEO_FOLDER, source_name)
-
-    if channel in processes:
-
-        process = processes[channel]
-
-        if process.poll() is None and channel in streams:
-            return streams[channel]
-
-        processes.pop(channel, None)
-        streams.pop(channel, None)
-
-    q = queue.Queue(maxsize=1800)
-
-    def run_ffmpeg():
-
-        is_audio = video.lower().endswith(".mp3")
-
-        if is_audio:
-
-            cmd = [
-                "ffmpeg",
-                "-hide_banner",
-                "-loglevel", "error",
-                "-re",
-                "-stream_loop", "-1",
-                "-i", video,
-                "-f", "lavfi",
-                "-i", "color=c=black:s=1280x720:r=25",
-                "-map", "1:v:0",
-                "-map", "0:a:0",
-                "-c:v", "libx264",
-                "-preset", "veryfast",
-                "-pix_fmt", "yuv420p",
-                "-c:a", "aac",
-                "-b:a", "128k",
-                "-ar", "44100",
-                "-f", "mpegts",
-                "-mpegts_flags", "+resend_headers",
-                "pipe:1"
-            ]
-
-        else:
-
-            cmd = [
-                "ffmpeg",
-                "-hide_banner",
-                "-loglevel", "error",
-                "-re",
-                "-stream_loop", "-1",
-                "-i", video,
-                "-c:v", "copy",
-                "-c:a", "aac",
-                "-b:a", "128k",
-                "-ar", "44100",
-                "-f", "mpegts",
-                "-mpegts_flags", "+resend_headers",
-                "pipe:1"
-            ]
-
+    for subscriber in subscribers:
         try:
-            process = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                bufsize=0
-            )
-        except Exception as e:
-            print("FFMPEG START ERROR:", e)
-            return
+            subscriber.put_nowait(data)
+        except queue.Full:
+            # Keep playback near the live edge for a slow client only.
+            try:
+                subscriber.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                subscriber.put_nowait(data)
+            except queue.Full:
+                pass
 
-        processes[channel] = process
+
+def _finish_stream(channel, state):
+    with stream_lock:
+        for subscriber in list(state["subscribers"]):
+            try:
+                subscriber.put_nowait(None)
+            except queue.Full:
+                try:
+                    subscriber.get_nowait()
+                    subscriber.put_nowait(None)
+                except (queue.Empty, queue.Full):
+                    pass
+        if streams.get(channel) is state:
+            streams.pop(channel, None)
+        if processes.get(channel) is state.get("process"):
+            processes.pop(channel, None)
+
+
+def _run_local_stream(channel, source_name, state):
+    video = os.path.join(VIDEO_FOLDER, source_name)
+    is_audio = video.lower().endswith(".mp3")
+
+    if is_audio:
+        cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-re",
+            "-stream_loop", "-1", "-i", video,
+            "-f", "lavfi", "-i", "color=c=black:s=1280x720:r=25",
+            "-map", "1:v:0", "-map", "0:a:0",
+            "-c:v", "libx264", "-preset", "veryfast",
+            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
+            "-ar", "44100", "-f", "mpegts", "-mpegts_flags", "+resend_headers", "pipe:1"
+        ]
+    else:
+        cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-re",
+            "-stream_loop", "-1", "-i", video,
+            "-c:v", "copy", "-c:a", "aac", "-b:a", "128k",
+            "-ar", "44100", "-f", "mpegts", "-mpegts_flags", "+resend_headers", "pipe:1"
+        ]
+
+    process = None
+    stderr_file = tempfile.TemporaryFile(mode="w+b")
+    try:
+        process = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=stderr_file,
+            bufsize=0
+        )
+        state["process"] = process
+        with stream_lock:
+            if streams.get(channel) is state:
+                processes[channel] = process
 
         print("STREAM STARTED:", channel, source_name)
 
+        while not state["stop_event"].is_set():
+            data = process.stdout.read(188 * 100)
+            if not data:
+                break
+            _broadcast_stream_data(state, data)
+
+        if state["stop_event"].is_set() and process.poll() is None:
+            process.terminate()
+
         try:
-            while True:
+            return_code = process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            return_code = process.wait()
 
-                data = process.stdout.read(188 * 100)
+        stderr_file.seek(0)
+        error_text = stderr_file.read().decode("utf-8", errors="replace").strip()
+        if return_code != 0:
+            print("FFMPEG EXIT:", channel, "code=", return_code)
+            if error_text:
+                print("FFMPEG ERROR:", channel, error_text[-4000:])
+        else:
+            print("FFMPEG EXIT:", channel, "code=0")
 
-                if not data:
-                    break
+    except Exception as e:
+        print("FFMPEG START/RUN ERROR:", channel, repr(e))
+    finally:
+        if process is not None:
+            try:
+                if process.stdout:
+                    process.stdout.close()
+            except Exception:
+                pass
+        stderr_file.close()
+        print("STREAM STOPPED:", channel)
+        _finish_stream(channel, state)
 
+
+def _run_remote_stream(channel, source_name, manifest, state):
+    response = None
+    try:
+        print("REMOTE STREAM CONNECTING:", manifest["stream_url"])
+        response = fetch_remote_stream(manifest["stream_url"])
+        state["process"] = response
+        with stream_lock:
+            if streams.get(channel) is state:
+                processes[channel] = response
+
+        print("REMOTE STREAM STARTED:", channel, source_name)
+        while not state["stop_event"].is_set():
+            data = response.read(188 * 100)
+            if not data:
+                break
+            _broadcast_stream_data(state, data)
+    except Exception as e:
+        if not state["stop_event"].is_set():
+            print("REMOTE STREAM ERROR:", channel, repr(e))
+    finally:
+        try:
+            if response is not None:
+                response.close()
+        except Exception:
+            pass
+        print("REMOTE STREAM STOPPED:", channel)
+        _finish_stream(channel, state)
+
+
+def create_stream(channel):
+    """Subscribe this HTTP viewer to a channel's shared encoder/relay."""
+    source_name = get_source_by_channel_id(channel)
+    if source_name is None:
+        return None
+
+    manifest = load_remote_manifest(source_name)
+    subscriber = queue.Queue(maxsize=120)
+
+    with stream_lock:
+        state = streams.get(channel)
+        if state is not None and state.get("source") == source_name and state["thread"].is_alive():
+            state["subscribers"].add(subscriber)
+            return subscriber
+
+        # Discard a stale state before starting a replacement worker.
+        if state is not None:
+            state["stop_event"].set()
+
+        state = {
+            "source": source_name,
+            "subscribers": {subscriber},
+            "stop_event": threading.Event(),
+            "process": None,
+            "thread": None,
+        }
+        streams[channel] = state
+
+        target = (
+            _run_remote_stream
+            if manifest else _run_local_stream
+        )
+        args = (channel, source_name, manifest, state) if manifest else (channel, source_name, state)
+        thread = threading.Thread(target=target, args=args, daemon=True)
+        state["thread"] = thread
+        thread.start()
+
+    return subscriber
+
+
+def stop_channel_stream(channel):
+    with stream_lock:
+        state = streams.get(channel)
+        if state is None:
+            return
+        state["stop_event"].set()
+        process = state.get("process")
+        if process is not None:
+            try:
+                if hasattr(process, "terminate"):
+                    process.terminate()
+                elif hasattr(process, "close"):
+                    process.close()
+            except Exception:
+                pass
+
+
+def unsubscribe_stream(channel, subscriber):
+    with stream_lock:
+        state = streams.get(channel)
+        if state is None:
+            return
+        state["subscribers"].discard(subscriber)
+        if not state["subscribers"]:
+            state["stop_event"].set()
+            process = state.get("process")
+            if process is not None:
                 try:
-                    q.put(data, timeout=2)
-
-                except queue.Full:
-
-                    try:
-                        q.get_nowait()
-                    except queue.Empty:
-                        pass
-
-                    try:
-                        q.put_nowait(data)
-                    except queue.Full:
-                        pass
-
-        finally:
-
-            if processes.get(channel) is process:
-                processes.pop(channel, None)
-
-            print("STREAM STOPPED:", channel)
-
-    streams[channel] = q
-
-    threading.Thread(
-        target=run_ffmpeg,
-        daemon=True
-    ).start()
-
-    return q
+                    if hasattr(process, "terminate"):
+                        process.terminate()
+                    elif hasattr(process, "close"):
+                        process.close()
+                except Exception:
+                    pass
 
 
 @app.route("/remote-screen/register", methods=["POST"])
@@ -562,90 +654,81 @@ def create_remote_manifest():
 
 @app.route("/live/<user>/<password>/<int:id>.ts")
 def live(user, password, id):
-
     if user != USERNAME or password != PASSWORD:
         return "Denied", 403
 
-
-    q = create_stream(id)
-
-
-    if q is None:
+    subscriber = create_stream(id)
+    if subscriber is None:
         return "Missing", 404
 
-
-    # =========================
-    # انتظار أول بيانات حقيقية
-    # =========================
-
     try:
-
-        first_data = q.get(
-            timeout=15
-        )
-
+        first_data = subscriber.get(timeout=20)
     except queue.Empty:
-
+        unsubscribe_stream(id, subscriber)
         return "Stream failed to start", 503
 
+    if first_data is None:
+        unsubscribe_stream(id, subscriber)
+        return "Stream ended", 503
 
     def gen():
-
-        # إرسال أول جزء حصلنا عليه
-        if first_data:
+        try:
             yield first_data
-
-
-        while True:
-
-            try:
-
-                data = q.get(
-                    timeout=15
-                )
-
-                if data:
-                    yield data
-
-
-            except queue.Empty:
-
-                # إذا لم يعد FFmpeg يعمل
-                # ننهي الاتصال بدل تحميل أبدي
-
-                process = processes.get(id)
-
-                if process is None:
-                    break
-
-                if hasattr(process, "poll"):
-                    if process.poll() is not None:
+            while True:
+                try:
+                    data = subscriber.get(timeout=20)
+                except queue.Empty:
+                    with stream_lock:
+                        state = streams.get(id)
+                        worker_alive = state is not None and state["thread"].is_alive()
+                    if not worker_alive:
                         break
+                    continue
 
+                if data is None:
+                    break
+                yield data
+        finally:
+            unsubscribe_stream(id, subscriber)
 
     return Response(
-
         gen(),
-
         mimetype="video/mp2t",
-
         headers={
-
-            "Cache-Control":
-            "no-cache, no-store, must-revalidate",
-
-            "Pragma":
-            "no-cache",
-
-            "Expires":
-            "0",
-
-            "Connection":
-            "keep-alive"
-
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Pragma": "no-cache",
+            "Expires": "0",
+            "Connection": "keep-alive"
         }
-
     )
+
+
+@app.route("/server_status")
+def server_status():
+    if request.args.get("username") != USERNAME or request.args.get("password") != PASSWORD:
+        return jsonify({"status": "unauthorized"}), 401
+
+    mapping = get_channel_ids()
+    with stream_lock:
+        active = []
+        total_viewers = 0
+        for channel, state in streams.items():
+            viewers = len(state["subscribers"])
+            total_viewers += viewers
+            active.append({
+                "channel_id": channel,
+                "source": state["source"],
+                "viewers": viewers,
+                "worker_alive": state["thread"].is_alive()
+            })
+
+    return jsonify({
+        "total_channels": len(get_sources()),
+        "active_channels": len(active),
+        "total_viewers": total_viewers,
+        "channels": active,
+        "channel_ids": mapping
+    })
 
 
 # =====================
@@ -811,13 +894,11 @@ def upload():
     )
 
 
-    save_path = os.path.join(
+    safe_filename = os.path.basename(file.filename.replace("\\", "/"))
+    if not safe_filename or safe_filename in (".", ".."):
+        return jsonify({"status": "error", "message": "Invalid filename"}), 400
 
-        VIDEO_FOLDER,
-
-        file.filename
-
-    )
+    save_path = os.path.join(VIDEO_FOLDER, safe_filename)
 
 
 
@@ -835,38 +916,13 @@ def upload():
 
 
 
-        # إيقاف القنوات القديمة
-
-        if "streams" in globals():
-
-            streams.clear()
-
-
-
-        if "processes" in globals():
-
-            for channel, process in list(processes.items()):
-
-                try:
-
-                    process.terminate()
-
-                except:
-
-                    pass
-
-
-            processes.clear()
-
-
-
         return jsonify({
 
             "status": "success",
 
             "message": "File uploaded",
 
-            "filename": file.filename
+            "filename": safe_filename
 
         })
 
@@ -892,35 +948,22 @@ def upload():
 
 @app.route("/delete/<name>")
 def delete(name):
+    safe_name = os.path.basename(name)
+    file_path = os.path.join(VIDEO_FOLDER, safe_name)
 
-    import os
-
-
-    # File path
-    file_path = os.path.join(
-        VIDEO_FOLDER,
-        name
-    )
-
-
-    # Delete video or audio file
-
-    if os.path.exists(file_path):
-
+    if os.path.isfile(file_path):
+        channel_id = get_channel_id(safe_name)
+        if channel_id is not None:
+            stop_channel_stream(channel_id)
         os.remove(file_path)
 
-
-
-    # Clear HLS cache
-
-    clear_hls()
-
-
+    if "clear_hls" in globals():
+        try:
+            clear_hls()
+        except Exception as e:
+            print("HLS CLEANUP ERROR:", e)
 
     return redirect("/")
-
-
-
 
 
 
