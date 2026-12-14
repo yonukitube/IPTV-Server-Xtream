@@ -269,7 +269,7 @@ def player_api():
                 "is_trial": "0",
                 "active_cons": "0",
                 "created_at": "1893456000",
-                "max_connections": "1",
+                "max_connections": "100",
                 "allowed_output_formats": [
                     "ts"
                 ]
