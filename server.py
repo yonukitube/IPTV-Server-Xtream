@@ -513,6 +513,11 @@ def create_stream(channel):
     with stream_lock:
         state = streams.get(channel)
         if state is not None and state.get("source") == source_name and state["thread"].is_alive():
+            # A viewer returned during the grace period: cancel the pending stop.
+            stop_timer = state.get("stop_timer")
+            if stop_timer is not None:
+                stop_timer.cancel()
+                state["stop_timer"] = None
             state["subscribers"].add(subscriber)
             return subscriber
 
@@ -526,6 +531,7 @@ def create_stream(channel):
             "stop_event": threading.Event(),
             "process": None,
             "thread": None,
+            "stop_timer": None,
         }
         streams[channel] = state
 
@@ -546,6 +552,10 @@ def stop_channel_stream(channel):
         state = streams.get(channel)
         if state is None:
             return
+        stop_timer = state.get("stop_timer")
+        if stop_timer is not None:
+            stop_timer.cancel()
+            state["stop_timer"] = None
         state["stop_event"].set()
         process = state.get("process")
         if process is not None:
@@ -558,23 +568,46 @@ def stop_channel_stream(channel):
                 pass
 
 
+def _stop_stream_after_grace(channel, state):
+    """Stop a channel only if it still has no viewers after the grace period."""
+    with stream_lock:
+        # Ignore an old timer if this channel has already been replaced.
+        if streams.get(channel) is not state:
+            return
+        state["stop_timer"] = None
+        if state["subscribers"]:
+            return
+
+        state["stop_event"].set()
+        process = state.get("process")
+        if process is not None:
+            try:
+                if hasattr(process, "terminate"):
+                    process.terminate()
+                elif hasattr(process, "close"):
+                    process.close()
+            except Exception as e:
+                print("STREAM STOP ERROR:", channel, repr(e))
+        print("STREAM GRACE PERIOD EXPIRED:", channel)
+
+
 def unsubscribe_stream(channel, subscriber):
     with stream_lock:
         state = streams.get(channel)
         if state is None:
             return
+
         state["subscribers"].discard(subscriber)
-        if not state["subscribers"]:
-            state["stop_event"].set()
-            process = state.get("process")
-            if process is not None:
-                try:
-                    if hasattr(process, "terminate"):
-                        process.terminate()
-                    elif hasattr(process, "close"):
-                        process.close()
-                except Exception:
-                    pass
+        if not state["subscribers"] and state.get("stop_timer") is None:
+            print("STREAM IDLE - waiting 10 seconds:", channel)
+            timer = threading.Timer(
+                10.0,
+                _stop_stream_after_grace,
+                args=(channel, state)
+            )
+            timer.daemon = True
+            state["stop_timer"] = timer
+            timer.start()
 
 
 @app.route("/remote-screen/register", methods=["POST"])
