@@ -685,7 +685,11 @@ def create_remote_manifest():
 
 
 
+# Xtream clients use several URL forms for the same live stream.
+# Keep the original .ts endpoint and accept the two forms seen in client logs.
 @app.route("/live/<user>/<password>/<int:id>.ts")
+@app.route("/live/<user>/<password>/<int:id>")
+@app.route("/<user>/<password>/<int:id>")
 def live(user, password, id):
     if user != USERNAME or password != PASSWORD:
         return "Denied", 403
@@ -733,6 +737,22 @@ def live(user, password, id):
             "Expires": "0",
             "Connection": "keep-alive"
         }
+    )
+
+
+@app.route("/xmltv.php")
+def xmltv():
+    """Return a valid empty XMLTV document for clients that request EPG."""
+    user = request.args.get("username", "")
+    password = request.args.get("password", "")
+    if user != USERNAME or password != PASSWORD:
+        return "Unauthorized", 401
+
+    xml = '<?xml version="1.0" encoding="UTF-8"?>\n<tv></tv>\n'
+    return Response(
+        xml,
+        content_type="application/xml; charset=utf-8",
+        headers={"Cache-Control": "no-cache, no-store, must-revalidate"}
     )
 
 
